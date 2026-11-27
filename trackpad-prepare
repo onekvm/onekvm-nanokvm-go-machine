@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+gadget=/sys/kernel/config/usb_gadget/onekvm_trackpad
+function=$gadget/functions/ffs.onekvm_trackpad
+mount_dir=/dev/ffs-onekvm-trackpad
+
+case "${1:-}" in
+    start)
+        mkdir -p "$gadget" "$function" "$mount_dir"
+        mounted=$(findmnt -rn -o SOURCE,FSTYPE -M "$mount_dir" || true)
+        if [ -n "$mounted" ]; then
+            [ "$mounted" = 'onekvm_trackpad functionfs' ] || {
+                echo "Unexpected mount at $mount_dir: $mounted" >&2
+                exit 1
+            }
+        else
+            mount -t functionfs onekvm_trackpad "$mount_dir"
+        fi
+        ;;
+    stop)
+        mounted=$(findmnt -rn -o SOURCE,FSTYPE -M "$mount_dir" || true)
+        if [ -n "$mounted" ]; then
+            [ "$mounted" = 'onekvm_trackpad functionfs' ] || {
+                echo "Unexpected mount at $mount_dir: $mounted" >&2
+                exit 1
+            }
+            umount "$mount_dir"
+        fi
+        [ ! -d "$function" ] || rmdir "$function"
+        [ ! -d "$gadget" ] || rmdir "$gadget"
+        rmdir "$mount_dir" 2>/dev/null || true
+        ;;
+    *)
+        echo "Usage: $0 start|stop" >&2
+        exit 2
+        ;;
+esac
