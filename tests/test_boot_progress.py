@@ -14,8 +14,8 @@ UNITS = ROOT / "boot-splash" / "systemd"
 def go_checkpoints():
     source = (ROOT / "boot-splash" / "onekvm-boot-splash.c").read_text()
     table = source[source.index("boot_stages[] = {"):]
-    go = table[table.index("#ifdef ONEKVM_SPLASH_GO"):table.index("#else")]
-    return re.findall(r'\{ "([a-z]+)", (\d+), (\d+) \}', go)
+    table = table[:table.index("};")]
+    return re.findall(r'\{ "([a-z]+)", (\d+), (\d+) \}', table)
 
 
 def init_lines():

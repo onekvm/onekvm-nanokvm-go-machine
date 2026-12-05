@@ -14,15 +14,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef ONEKVM_SPLASH_GO
 /* NanoKVM Go: landscape canvas on a 240x284 ST7789P3 framebuffer. */
 enum { WIDTH = 284, HEIGHT = 240, PANEL_WIDTH = 240, PANEL_HEIGHT = 284 };
 #define PANEL_FBTFT_ID "fb_st7789p3"
-#else
-/* Pro Desk: landscape canvas on a 172x320 JD9853 framebuffer. */
-enum { WIDTH = 320, HEIGHT = 172, PANEL_WIDTH = 172, PANEL_HEIGHT = 320 };
-#define PANEL_FBTFT_ID "fb_jd9853"
-#endif
 /* Layouts are drawn for 172 rows and centered vertically on taller canvases. */
 enum { LAYOUT_HEIGHT = 172, TOP_PAD = (HEIGHT - LAYOUT_HEIGHT) / 2 };
 enum { BAR_HEIGHT = 4, INSTALL_BAR_WIDTH = 232, INSTALL_BAR_X = (WIDTH - INSTALL_BAR_WIDTH) / 2,
@@ -145,7 +139,6 @@ static const struct {
     unsigned char percent;
     unsigned short next_ms;
 } boot_stages[] = {
-#ifdef ONEKVM_SPLASH_GO
     /*
      * U-Boot fills 2% and 4% while loading the slot (onekvm_go.c), then the
      * initramfs draws `initramfs`, starts the animator and marks `storage`
@@ -159,11 +152,6 @@ static const struct {
     { "initramfs", 17, 2200 }, { "storage", 30, 2300 }, { "early", 45, 3400 },
     { "sysinit", 65, 2200 }, { "basic", 79, 2000 }, { "screen", 91, 1500 },
     { "done", 100, 0 },
-#else
-    /* Firstboot marks storage; the root system and screen service the rest. */
-    { "storage", 10, 4400 }, { "early", 37, 3100 }, { "sysinit", 56, 1500 },
-    { "basic", 65, 2100 }, { "screen", 78, 4000 }, { "done", 100, 0 },
-#endif
 };
 enum { BOOT_STAGES = sizeof(boot_stages) / sizeof(boot_stages[0]) };
 
@@ -282,18 +270,13 @@ static int valid_panel(const struct fb_var_screeninfo *var,
 }
 
 /*
- * Byte offset of canvas pixel (x, y) in the native framebuffer. Either way a
- * canvas column is one native row, so a bar column is one short run there.
+ * Byte offset of canvas pixel (x, y) in the native framebuffer. A canvas
+ * column is one native row, so a bar column is one short run there.
  */
 static size_t panel_offset(unsigned x, unsigned y, size_t stride)
 {
-#ifdef ONEKVM_SPLASH_GO
-    /* Go panel is mounted 90 degrees from the framebuffer's native orientation. */
+    /* The panel is mounted 90 degrees from the framebuffer's native orientation. */
     return (size_t)x * stride + (size_t)(PANEL_WIDTH - 1 - y) * 2;
-#else
-    /* Desk panel is mounted 270 degrees from the framebuffer's native orientation. */
-    return (size_t)(PANEL_HEIGHT - 1 - x) * stride + (size_t)y * 2;
-#endif
 }
 
 static void put_pixel(uint8_t *pixels, size_t offset, uint16_t color)

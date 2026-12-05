@@ -21,7 +21,8 @@ def rgb565(pixel):
 
 
 def add(name, image):
-    assert 0 < image.width <= 320 and 0 < image.height <= 172
+    # Every asset fits the 284-wide canvas and the 172-row layout.
+    assert 0 < image.width <= 284 and 0 < image.height <= 172
     data = image.tobytes()
     pixels = [rgb565(data[i:i + 3]) for i in range(0, len(data), 3)]
     runs = []
