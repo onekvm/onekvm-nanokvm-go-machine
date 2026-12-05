@@ -28,7 +28,7 @@ Used by the `onekvm-distro` firmware, boot image and SD image recipes. None of t
 | `package-firmware.py` | ROM `boot.bin` (signed SPL, two copies), `atf.img` (BL31) and `uboot.bin` |
 | `package-fit.py` | `boot.itb` for the mainline U-Boot: one FIT with the AArch64 Image (with initramfs, gzip) and the Go DTB, each with a SHA-256 hash, and the image's build ID in its configuration; rejects the same images as `package-boot.py`, a DTB that is not for the Go, and a FIT larger than the U-Boot load window |
 | `package-boot.py` | Axera `kernel.img` (AArch64 Image with initramfs) and `dtb.img` for the vendor U-Boot; rejects images that would overlap BL31 or the DTB |
-| `build-sd.py` | A/B SD image from either boot format; checks the firmware and boot files against their manifests and the root image against the slot size and the free FAT space |
+| `build-sd.py` | Boot FAT of the A/B SD image from either boot format, after checking the firmware and boot files against their manifests; the shared storage image builder of `onekvm-system-lifecycle` (profile `go-sd`) then writes the image |
 
 ## SD card layout
 
@@ -37,10 +37,10 @@ Same slot sizes as NanoKVM Pro SD, 512-byte sectors:
 | Partition | Start sector | Content |
 | --- | ---: | --- |
 | MBR | 0 | Partition table only. BootROM and SPL load `boot.bin` and the files after it from the first FAT partition |
-| p1, FAT32, 128 MiB, active, label `ONEKVMBOOT` | 2048 | `boot.bin`, `uboot.bin`, `atf.img`, the boot images of both slots, `boot-slot`, and the `onekvm/` settings folder. The SD image carries slot A's boot images and the root image to install |
-| p2, 128 MiB | 264192 | Read-only root A, SquashFS. The SD image does not cover it; see below |
-| p3, 128 MiB | 526336 | Read-only root B, SquashFS. The SD image does not cover it; see below |
-| p4, userdata | 788480 | Created on the first SD boot up to the end of the card and formatted f2fs. Existing f2fs or ext4 userdata is kept |
+| p1, FAT32, 128 MiB, active, label `ONEKVMBOOT` | 2048 | `boot.bin`, `uboot.bin`, `atf.img`, the boot images of both slots, `boot-slot`, `uEnv.txt`, and the `onekvm/` settings folder. The SD image carries slot A's boot images |
+| p2, 128 MiB | 264192 | Read-only root A, SquashFS. The SD image holds only the root image |
+| p3, 128 MiB | 526336 | Read-only root B, SquashFS. Added on the first SD boot |
+| p4, userdata | 788480 | Added on the first SD boot up to the end of the card and formatted f2fs. Existing f2fs or ext4 userdata is kept |
 
 Each slot's boot images depend on the U-Boot:
 
@@ -61,16 +61,34 @@ the new image ships, as on NanoKVM Pro, so they cannot hide the image's versions
 If userdata cannot be mounted, Go still boots, and changes last until the
 next reboot.
 
-The SD image holds only the partition table and the used part of the FAT, so
-writing it leaves both root slots and userdata untouched. The root image is
-the FAT file `onekvm/root.squashfs`. The first boot from slot A shows the
-installing screen, writes that file to p2 and p3, reads both back from the card
-and deletes the file; slot A does not boot until this succeeds. It then copies
-slot A's boot images to slot B as `onekvm/install-b` asks, reads them back and
-deletes that file; if this fails, slot A boots without a fallback slot. An
+The SD image holds the partition table with p1 and p2, the used part of the
+FAT, root A in p2 (only as long as the root image) and the image trailer, so
+writing it leaves userdata untouched. The first boot grows p2 to its slot and
+adds p3 and p4 in one write of the partition table; it moves no data and keeps
+an existing userdata partition and its file system. The first boot from slot A
+then shows the installing screen and copies slot A to slot B as
+`onekvm/install-b` asks: root A to p3, read back from the card, then slot A's
+boot images, so slot B's boot images appear only with a complete root B. The
+file goes last. If this fails, slot A boots without a fallback slot, and an
 interrupted install runs again at the next boot. An update written to slot B
-deletes `onekvm/install-b` too. The root image must fit on the FAT next to the
-boot images, about 110 MiB.
+deletes `onekvm/install-b` too. The image builder rejects a root image larger
+than its 128 MiB slot.
+
+The mainline U-Boot appends `othbootargs` from `uEnv.txt` on the FAT to the
+Linux command line:
+
+```text
+othbootargs=systemd.show_status=error
+```
+
+The image sets `systemd.show_status=error`; edit or delete the line on `/boot`
+and reboot to change it. The arguments are added after the built-in ones and
+before `rauc.slot=`. U-Boot ignores the whole file when it is larger than 4 KiB,
+its arguments are longer than 1024 characters, it holds bytes other than
+printable ASCII, tabs and line ends, or the arguments contain `rauc.slot=` or
+`onekvm.build-id=`, and boots as without it. Updates do not replace
+`uEnv.txt`. A card written before the U-Boot that reads it keeps its U-Boot
+across updates, so the file has no effect there.
 
 A card without `boot-slot` keeps the earlier layout: `boot.itb` (mainline
 U-Boot) or `kernel.img` and `dtb.img` (vendor U-Boot) on FAT, and an ext4 root in p2 that
@@ -96,7 +114,7 @@ Before mounting any SD partition, the initramfs runs the Recovery hook from
 `onekvm-nanokvm-recovery`. It enters Recovery when BOOT is held at power-on,
 after Recovery in the system settings, with `onekvm_recovery=1`, or after ten
 boots that did not run normally for two minutes; it also performs a requested
-factory reset. A new card gets its userdata partition first, because Recovery
+factory reset. A written image grows to the A/B layout first, because Recovery
 checks all four partitions. NFS boots never clear the counter, so they do not
 count. Recovery exports the whole SD card as USB mass storage with an ACM
 console, also on UART3, and the screen says to write the image to it. In
@@ -122,7 +140,7 @@ watchdog reset.
 
 ## Tests
 
-`make test` checks the boot inputs (`package-fit.py`, `package-boot.py`), the SD layout, the boot splash rendering, the boot bar and its hand-off from the initramfs to the root system.
+`make test` checks the boot inputs (`package-fit.py`, `package-boot.py`), the boot FAT and `uEnv.txt`, the first boot install of slot B, the boot splash rendering, the boot bar and its hand-off from the initramfs to the root system.
 
 ## License
 
