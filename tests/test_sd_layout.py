@@ -1,10 +1,11 @@
-"""Keep the SD layout readable by BootROM/SPL FatFs and the A/B initramfs."""
+"""Keep the SD boot FAT readable by BootROM/SPL FatFs, U-Boot and the A/B initramfs."""
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import struct
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,135 +16,103 @@ sd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sd)
 
 
-class Layout(unittest.TestCase):
-    def test_mbr_keeps_boot_area_and_slot_geometry(self):
-        table = sd.mbr()
-        self.assertEqual(table[:440], bytes(440))
-        self.assertEqual(table[440:444], bytes.fromhex("47564b4f"))
-        self.assertEqual(table[510:], b"\x55\xaa")
-        entries = [struct.unpack_from("<B3sB3sII", table, 446 + n * 16) for n in range(4)]
-        self.assertEqual([(e[0], e[2], e[4], e[5]) for e in entries], [
-            (0x80, 0x0C, 2048, 262144),
-            (0, 0x83, 264192, 262144),
-            (0, 0x83, 526336, 262144),
-            (0, 0, 0, 0),
-        ])
-        self.assertEqual(sd.USERDATA_START, 788480)
-
-    def root(self, directory, magic, size, offset=0):
-        path = Path(directory) / "root"
-        with path.open("wb") as f:
-            f.truncate(size)
-            f.seek(offset)
-            f.write(struct.pack("<I", magic))
-        return path
-
-    def test_root_must_be_squashfs_within_one_slot(self):
-        with tempfile.TemporaryDirectory() as temp:
-            sd.check_root(self.root(temp, sd.SQUASHFS_MAGIC, 128 << 20))
-            with self.assertRaises(ValueError):
-                # An EROFS root carries its magic at offset 1024.
-                sd.check_root(self.root(temp, 0xE0F5E1E2, 4096, offset=1024))
-            with self.assertRaises(ValueError):
-                sd.check_root(self.root(temp, sd.SQUASHFS_MAGIC, (128 << 20) + 512))
-            with self.assertRaises(ValueError):
-                sd.check_root(self.root(temp, sd.SQUASHFS_MAGIC, (64 << 20) + 512))
-
-    def boot_fat(self, images, names):
+class BootFat(unittest.TestCase):
+    def boot_fat(self, images, names, extra="systemd.show_status=error"):
         copied = []
         mkfs = []
 
-        def run(command, check=False):
+        def run(command, check=False, **kwargs):
             if command[0] == "mcopy":
                 copied.append((command[-1], Path(command[-2]).read_bytes()))
             elif command[0] == "mkfs.vfat":
                 mkfs.extend(command)
+                self.assertEqual(Path(command[-1]).stat().st_size, 128 << 20)
             return subprocess.CompletedProcess(command, 0)
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in (*sd.FIRMWARE, *names, "root"):
+            for name in (*sd.FIRMWARE, *names):
                 (root / name).write_bytes(name.encode())
             with patch.object(sd.subprocess, "run", side_effect=run):
-                sd.boot_fat(root / "boot.fat", root, root, images, root / "root")
+                sd.boot_fat(root / "boot.fat", root, root, images, extra)
+            # Only the FAT image stays behind.
+            self.assertEqual(sorted(p.name for p in root.iterdir()), sorted((*sd.FIRMWARE, *names, "boot.fat")))
         files = dict(copied)
         self.assertEqual(files["::boot-slot"], b"A\n")
         self.assertIn("::" + sd.INSTALL_MARKER, files)
-        # The image ends with the root file.
-        self.assertEqual(copied[-1], ("::onekvm/root.squashfs", b"root"))
         self.assertEqual(mkfs[mkfs.index("-h") + 1], str(sd.BOOT_START))
+        self.assertEqual(mkfs[mkfs.index("-F") + 1], "32")
         return files
 
-    def test_fat_holds_capsule_slot_a_root_and_asks_to_install(self):
-        copied = self.boot_fat({"architecture": "arm64"}, ("kernel.img", "dtb.img"))
-        self.assertEqual(sorted(copied), sorted([
-            "::boot.bin", "::atf.img", "::uboot.bin", "::kernel-a.img", "::dtb-a.img",
-            "::boot-slot", "::onekvm/install-b", "::onekvm/root.squashfs"]))
-        self.assertEqual(copied["::kernel-a.img"], b"kernel.img")
-
-    def test_fat_holds_fit_slot_a_root_and_asks_to_install(self):
+    def test_fat_holds_fit_slot_a_and_asks_to_install_slot_b(self):
         copied = self.boot_fat({"format": "fit", "architecture": "arm64"}, ("boot.itb",))
         self.assertEqual(sorted(copied), sorted([
             "::boot.bin", "::atf.img", "::uboot.bin", "::boot-a.itb", "::boot-slot",
-            "::onekvm/install-b", "::onekvm/root.squashfs"]))
+            "::uEnv.txt", "::onekvm/install-b"]))
         self.assertEqual(copied["::boot-a.itb"], b"boot.itb")
 
-    def test_a_root_that_does_not_fit_on_the_fat_is_rejected(self):
-        def run(command, check=False):
-            full = command[0] == "mcopy" and command[-1] == "::" + sd.ROOT_FILE
-            return subprocess.CompletedProcess(command, 1 if full else 0)
+    def test_fat_holds_the_capsule_pair_of_the_vendor_u_boot(self):
+        copied = self.boot_fat({"architecture": "arm64"}, ("kernel.img", "dtb.img"))
+        self.assertEqual(copied["::kernel-a.img"], b"kernel.img")
+        self.assertEqual(copied["::dtb-a.img"], b"dtb.img")
 
+    def test_uenv_carries_the_default_arguments_for_u_boot(self):
+        copied = self.boot_fat({"format": "fit", "architecture": "arm64"}, ("boot.itb",))
+        lines = copied["::uEnv.txt"].decode().splitlines()
+        self.assertEqual(lines[-1], "othbootargs=systemd.show_status=error")
+        self.assertTrue(all(line.startswith("#") for line in lines[:-1]))
+        self.assertLessEqual(len(copied["::uEnv.txt"]), 4096)
+
+    def test_arguments_u_boot_would_ignore_are_rejected(self):
+        for extra in ("x" * 1025, "rauc.slot=B", "a onekvm.build-id=x", "tab\there", " lead", "é"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                sd.uenv(extra)
+        self.assertIn("othbootargs=quiet loglevel=3\n", sd.uenv("quiet loglevel=3"))
+        self.assertTrue(sd.uenv("").endswith("othbootargs=\n"))
+
+    @unittest.skipUnless(shutil.which("mcopy") and (shutil.which("mkfs.vfat") or Path("/usr/sbin/mkfs.vfat").exists()),
+                         "needs dosfstools and mtools")
+    def test_real_fat_is_fat32_at_the_partition_start(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in (*sd.FIRMWARE, "boot.itb", "root"):
-                (root / name).write_bytes(name.encode())
-            with patch.object(sd.subprocess, "run", side_effect=run), self.assertRaises(ValueError):
-                sd.boot_fat(root / "boot.fat", root, root, {"format": "fit"}, root / "root")
+            for name in (*sd.FIRMWARE, "boot.itb"):
+                (root / name).write_bytes(name.encode() * 100)
+            sd.boot_fat(root / "boot.fat", root, root, {"format": "fit"}, "systemd.show_status=error")
+            data = (root / "boot.fat").read_bytes()
+        self.assertEqual(len(data), 128 << 20)
+        self.assertEqual(int.from_bytes(data[28:32], "little"), sd.BOOT_START)
+        self.assertEqual(int.from_bytes(data[32:36], "little"), sd.BOOT_SECTORS)
 
-    def fat32(self, path, last_cluster):
-        """A FAT32 image: 512-byte sectors, 2-sector clusters, 32 reserved sectors, two 8-sector FATs."""
-        boot = bytearray(512)
-        struct.pack_into("<HBHB", boot, 11, 512, 2, 32, 2)
-        struct.pack_into("<I", boot, 36, 8)
-        table = bytearray(8 * 512)
-        struct.pack_into("<III", table, 0, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF)
-        # A chain ending in last_cluster, with a free cluster before it.
-        struct.pack_into("<I", table, 4 * (last_cluster - 2), last_cluster)
-        struct.pack_into("<I", table, 4 * last_cluster, 0x0FFFFFFF)
-        with path.open("wb") as f:
-            f.truncate(1 << 20)
-            f.write(boot)
-            f.seek(32 * 512)
-            f.write(table)
 
-    def test_fat_end_is_the_end_of_the_last_allocated_cluster(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "boot.fat"
-            self.fat32(path, 100)
-            # Data area at sector 32 + 2 * 8; clusters 2..100 take 99 * 2 sectors.
-            self.assertEqual(sd.fat_end(path), (48 + 99 * 2) * 512)
+class Image(unittest.TestCase):
+    def test_the_shared_builder_assembles_the_go_sd_image(self):
+        calls = []
 
-    def test_image_holds_the_mbr_and_the_used_fat_only(self):
-        def fat(path, firmware, boot, images, rootfs):
-            self.fat32(path, 300)
-            with path.open("r+b") as f:
-                f.seek(sd.fat_end(path) - 3)
-                f.write(b"END")
-                f.write(b"free space")
+        def fat(path, firmware, boot, images, extra):
+            path.write_bytes(b"fat")
+            calls.append(("fat", extra))
+
+        def run(command, check=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
 
         with tempfile.TemporaryDirectory() as temp:
-            root = self.root(temp, sd.SQUASHFS_MAGIC, 3 << 20)
             output = Path(temp) / "sd.img"
-            argv = ["build-sd.py", "--firmware", temp, "--boot", temp, "--rootfs", str(root),
-                    "--output", str(output)]
+            argv = ["build-sd.py", "--firmware", temp, "--boot", temp, "--rootfs", temp + "/root",
+                    "--output", str(output), "--image-builder", temp + "/builder.py",
+                    "--build-id", "0.2.0-onekvm-nanokvm-go-r30", "--extra-bootargs", "quiet",
+                    "--network-policy"]
             with patch.object(sd, "check_inputs", return_value={"format": "fit"}), \
-                    patch.object(sd, "boot_fat", side_effect=fat), patch("sys.argv", argv):
+                    patch.object(sd, "boot_fat", side_effect=fat), \
+                    patch.object(sd.subprocess, "run", side_effect=run), patch("sys.argv", argv):
                 sd.main()
-            image = output.read_bytes()
-        self.assertEqual(len(image), sd.BOOT_START * 512 + (48 + 299 * 2) * 512)
-        self.assertEqual(image[:512], sd.mbr())
-        self.assertEqual(image[sd.BOOT_START * 512 + 11:sd.BOOT_START * 512 + 13], struct.pack("<H", 512))
-        self.assertTrue(image.endswith(b"END"))
+            # The full-size FAT is a temporary input.
+            self.assertFalse(Path(str(output) + ".fat").exists())
+        self.assertEqual(calls[0], ("fat", "quiet"))
+        self.assertEqual(calls[1], [sys.executable, temp + "/builder.py", "--profile", "go-sd",
+                                    "--boot", str(output) + ".fat", "--rootfs", temp + "/root",
+                                    "--output", str(output), "--build-id", "0.2.0-onekvm-nanokvm-go-r30",
+                                    "--network-policy"])
 
     def test_inputs_must_match_their_manifests(self):
         with tempfile.TemporaryDirectory() as temp:
