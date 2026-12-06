@@ -12,10 +12,13 @@ mkdir -p /run/onekvm /newroot /boot-config
 mkdir -p -m 1777 /tmp
 
 fail() {
-    echo "OneKVM Go: $*; waiting for hardware watchdog reset"
     # Stop the feeder without magic-closing the hardware watchdog.
-    kill -KILL "$watchdog_pid" 2>/dev/null || :
-    while :; do sleep 10; done
+    if [ -n "$watchdog_pid" ] && kill -KILL "$watchdog_pid" 2>/dev/null; then
+        echo "OneKVM Go: $*; waiting for hardware watchdog reset"
+        while :; do sleep 10; done
+    fi
+    echo "OneKVM Go: $*; restarting"
+    exec reboot -f
 }
 
 # The initramfs BusyBox od has no -A/-t/-j/-N; hexdump has -s/-n/-e.
@@ -23,10 +26,16 @@ bytes_hex() {
     hexdump -v -s "$2" -n "$3" -e '1/1 "%02x"' "$1" 2>/dev/null
 }
 
-# The SD layout shared with Recovery, RAUC and the image builder, and the
-# first boot of a written image (onekvm-system-lifecycle).
-. /usr/lib/onekvm/storage-layout.sh
-. /usr/lib/onekvm/carrier-expand.sh
+mount_slot_root() (
+    if [ "$(bytes_hex "$1" 0 4)" = 68737173 ]; then
+        fstype=squashfs
+    elif [ "$(bytes_hex "$1" 1024 4)" = e2e1f5e0 ]; then
+        fstype=erofs
+    else
+        return 1
+    fi
+    mount -t "$fstype" -o ro "$1" /rofs
+)
 
 # Only the complete A/B layout: disk ID and exact slot geometry. p4 may be
 # missing on a card too small for userdata.
@@ -110,7 +119,7 @@ mount_ab_root() {
     root=/dev/mmcblk1p2
     [ "$1" = B ] && root=/dev/mmcblk1p3
     mkdir -p /rofs /userdata
-    mount -t squashfs -o ro "$root" /rofs || fail "slot $1 root mount failed"
+    mount_slot_root "$root" || fail "slot $1 root mount failed"
     if [ ! -b /dev/mmcblk1p4 ] || ! mount_userdata; then
         # Settings are not kept, but the device stays reachable and the
         # userdata partition is left untouched for repair.
@@ -179,10 +188,14 @@ recovery_check() {
 
 # Returns once the timer is armed and the feeder's PID is published.
 /usr/libexec/onekvm/onekvm-go-watchdog --boot &&
-    read -r watchdog_pid </run/onekvm/boot-watchdog.pid || {
-    echo 'OneKVM Go: watchdog could not be armed; refusing unattended boot'
-    while :; do sleep 10; done
-}
+    read -r watchdog_pid </run/onekvm/boot-watchdog.pid ||
+    fail 'watchdog could not be armed'
+
+# Load the shared SD layout after the hardware watchdog is armed.
+for library in /usr/lib/onekvm/storage-layout.sh /usr/lib/onekvm/carrier-expand.sh; do
+    [ -r "$library" ] || fail "missing $library"
+    . "$library" || fail "cannot load $library"
+done
 
 # The logo stays until the screen service draws; display errors never stop boot.
 # The boot bar continues from U-Boot; the animator keeps it moving, survives

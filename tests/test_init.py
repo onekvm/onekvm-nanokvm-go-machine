@@ -13,8 +13,8 @@ ROOT = Path(__file__).parents[1]
 
 def init_function(name):
     lines = (ROOT / "init").read_text().splitlines()
-    start = lines.index(name + "() {")
-    end = lines.index("}", start)
+    start = next(i for i, line in enumerate(lines) if line.startswith(name + "() "))
+    end = lines.index("}" if lines[start].endswith("{") else ")", start)
     return "\n".join(lines[start:end + 1])
 
 
@@ -43,6 +43,31 @@ class BytesHex(unittest.TestCase):
             self.assertEqual(self.read(image, 1024, 4), "1020f5f2")
             self.assertEqual(self.read(image, 1080, 2), "53ef")
 
+
+
+@unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
+class SlotRootMount(unittest.TestCase):
+    def test_selects_the_read_only_mount_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "slot.img"
+            tools = Path(temp) / "tools"
+            tools.mkdir()
+            os.symlink(shutil.which("busybox"), tools / "hexdump")
+            script = "\n".join((init_function("bytes_hex"), init_function("mount_slot_root"),
+                                'mount() { printf "%s\n" "$*"; }', 'mount_slot_root "$1"'))
+            for fstype, data in (("squashfs", b"hsqs"),
+                                 ("erofs", bytes(1024) + b"\xe2\xe1\xf5\xe0"),
+                                 (None, bytes(2048))):
+                with self.subTest(fstype=fstype):
+                    image.write_bytes(data)
+                    result = subprocess.run([shutil.which("busybox"), "sh", "-c", script, "sh", str(image)],
+                                            env={"PATH": str(tools)}, capture_output=True, text=True)
+                    if fstype is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
+                    else:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, f"-t {fstype} -o ro {image} /rofs\n")
 
 
 @unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
@@ -104,6 +129,46 @@ class FirstBootInstall(unittest.TestCase):
             self.assertNotEqual(self.run_init(temp, "install_slot_b", root_b_copied=False), 0)
             self.assertEqual(sorted(p.name for p in boot.iterdir()), ["boot-a.itb", "onekvm"])
             self.assertTrue((boot / "onekvm" / "install-b").exists())
+
+
+@unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
+class StartupFailure(unittest.TestCase):
+    def run_startup(self, missing, arm_watchdog):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            busybox = shutil.which("busybox")
+            for library in ("storage-layout.sh", "carrier-expand.sh"):
+                if library != missing:
+                    (work / library).write_text(":\n")
+            (work / "pid").write_text("123\n")
+            reboot = work / "reboot"
+            reboot.write_text(f"#!{busybox} sh\nprintf 'reboot %s\\n' \"$*\"\nexit 42\n")
+            reboot.chmod(0o755)
+            init = (ROOT / "init").read_text()
+            startup = init[init.index("# Returns once the timer is armed"):init.index("# The logo stays")]
+            startup = (startup.replace("/usr/libexec/onekvm/onekvm-go-watchdog", "arm_watchdog")
+                       .replace("/run/onekvm/boot-watchdog.pid", str(work / "pid"))
+                       .replace("/usr/lib/onekvm/", f"{work}/"))
+            script = "\n".join((init_function("fail"),
+                                f"arm_watchdog() {{ return {0 if arm_watchdog else 1}; }}",
+                                'kill() { printf "kill %s\n" "$*"; }',
+                                "sleep() { exit 43; }", startup))
+            return subprocess.run([busybox, "sh", "-c", script], env={"PATH": temp},
+                                  capture_output=True, text=True, timeout=5)
+
+    def test_missing_library_stops_the_watchdog_feeder(self):
+        for library in ("storage-layout.sh", "carrier-expand.sh"):
+            with self.subTest(library=library):
+                result = self.run_startup(library, arm_watchdog=True)
+                self.assertEqual(result.returncode, 43)
+                self.assertIn("kill -KILL 123", result.stdout)
+                self.assertIn(f"/{library}; waiting for hardware watchdog reset", result.stdout)
+
+    def test_watchdog_failure_calls_forced_reboot(self):
+        result = self.run_startup("storage-layout.sh", arm_watchdog=False)
+        self.assertEqual(result.returncode, 42)
+        self.assertIn("watchdog could not be armed; restarting", result.stdout)
+        self.assertIn("reboot -f", result.stdout)
 
 
 class InitramfsBusyBox(unittest.TestCase):
