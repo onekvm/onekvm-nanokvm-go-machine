@@ -16,7 +16,7 @@ Sipeed NanoKVM Go（AX620Q，ARM64）的机型文件，由 `onekvm-distro` 的
 | `onekvm-boot-splash` | `boot-splash/` | 屏幕上的启动 logo、启动进度条及其动画进程，供 initramfs、根系统和屏幕服务调用 |
 | `onekvm-boot-progress` | `boot-splash/systemd/` | 根系统启动期间推进启动进度条的 systemd 单元 |
 | `onekvm-nanokvm-go-boot` | `watchdog.c`、`watchdog-handoff`、`go-udhcpc` | 启动阶段 watchdog 喂狗程序及其交接；NFS 根目录的地址、路由和 DNS |
-| `onekvm-machine-nanokvm-go` | `machine.json`、`edid/`、`*.service`、`*.conf`、`99-peripherals.rules`、`grow-root` | 机型身份、EDID 预设、systemd 单元和 drop-in、udev 规则、单根分区 SD 卡的根分区扩容 |
+| `onekvm-machine-nanokvm-go` | `machine.json`、`*.service`、`*.conf`、`99-peripherals.rules`、`grow-root` | 机型身份、systemd 单元和 drop-in、udev 规则、单根分区 SD 卡的根分区扩容 |
 
 ## 构建工具
 
@@ -108,10 +108,12 @@ OneKVM 的重启同样通过 5 秒硬件 watchdog 复位完成。
 
 ## EDID
 
+机型包将 `onekvm-distro` 维护的预设安装到 `/usr/share/onekvm/edid/presets/`。
+
 | 预设 | 模式 |
 | --- | --- |
 | `factory.edid.bin` | 默认 1920×1080 @ 60 Hz，所有机型是同一个文件（`onekvm-distro` 的 `onekvm-machine-files.inc`） |
-| `1080p60.edid.bin` | 1920×1080 @ 60 Hz，来自 `onekvm-distro` |
+| `1080p60.edid.bin` | 1920×1080 @ 60 Hz |
 | `720p60.edid.bin` | 1280×720 @ 60 Hz |
 
 `720p60.edid.bin` 使用独立的 PnP 产品号，与 Pro 的同名预设内容相同。
