@@ -17,7 +17,7 @@ with the factory-formatted FAT; the firmware manifest still says
 | `onekvm-boot-splash` | `boot-splash/` | Boot logo, boot bar and its animator on the panel, for the initramfs, the root system and the screen service |
 | `onekvm-boot-progress` | `boot-splash/systemd/` | Units that advance the boot bar while the root system starts |
 | `onekvm-nanokvm-go-boot` | `watchdog.c`, `watchdog-handoff`, `go-udhcpc` | Boot watchdog feeder and its hand-off; address, routes and DNS for the NFS root |
-| `onekvm-machine-nanokvm-go` | `machine.json`, `edid/`, `*.service`, `*.conf`, `99-peripherals.rules`, `grow-root` | Machine identity, EDID presets, systemd units and drop-ins, udev rules, root expansion for single-root SD cards |
+| `onekvm-machine-nanokvm-go` | `machine.json`, `*.service`, `*.conf`, `99-peripherals.rules`, `grow-root` | Machine identity, systemd units and drop-ins, udev rules, root expansion for single-root SD cards |
 
 ## Build tools
 
@@ -130,10 +130,13 @@ watchdog reset.
 
 ## EDID
 
+The machine package installs the presets maintained in `onekvm-distro` under
+`/usr/share/onekvm/edid/presets/`.
+
 | Preset | Mode |
 | --- | --- |
 | `factory.edid.bin` | Default 1920×1080 @ 60 Hz, the same file on every machine (`onekvm-machine-files.inc` in `onekvm-distro`) |
-| `1080p60.edid.bin` | 1920×1080 @ 60 Hz, from `onekvm-distro` |
+| `1080p60.edid.bin` | 1920×1080 @ 60 Hz |
 | `720p60.edid.bin` | 1280×720 @ 60 Hz |
 
 `720p60.edid.bin` has its own PnP product ID, the same bytes as the Pro preset.
