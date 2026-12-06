@@ -4,42 +4,21 @@
 #undef main
 #include <assert.h>
 
-#ifndef ONEKVM_SPLASH_GO
-static void check_rotation(size_t stride)
-{
-    uint16_t frame[WIDTH * HEIGHT] = {0};
-    size_t size = stride * PANEL_HEIGHT;
-    uint8_t *pixels = malloc(size + 16);
-    assert(pixels);
-    memset(pixels, 0xa5, size + 16);
-    frame[0] = 0x1234;
-    frame[WIDTH - 1] = 0x5678;
-    frame[(HEIGHT - 1) * WIDTH] = 0x9abc;
-    frame[WIDTH * HEIGHT - 1] = 0xdef0;
-    rotate_panel(pixels, stride, frame);
-    assert(pixels[319 * stride] == 0x34 && pixels[319 * stride + 1] == 0x12);
-    assert(pixels[0] == 0x78 && pixels[1] == 0x56);
-    assert(pixels[319 * stride + 342] == 0xbc && pixels[319 * stride + 343] == 0x9a);
-    assert(pixels[342] == 0xf0 && pixels[343] == 0xde);
-    for (unsigned y = 0; y < PANEL_HEIGHT; y++)
-        for (size_t x = 344; x < stride; x++)
-            assert(pixels[y * stride + x] == 0xa5);
-    for (unsigned i = 0; i < 16; i++)
-        assert(pixels[size + i] == 0xa5);
-    free(pixels);
-}
-
 static void check_error_message(void)
 {
     uint16_t plain[WIDTH * HEIGHT], text[WIDTH * HEIGHT];
     const char *message = "OneKVM NanoKVM storage migration: rootfs A is neither SquashFS nor EROFS; refusing initialization";
+    /* Up to three rows of log text from the top of the layout. */
+    const unsigned top = TOP_PAD + 6, last_row = top + 2 * (LOG_FONT_HEIGHT + 1),
+                   bottom = last_row + LOG_FONT_HEIGHT,
+                   right = 12 + (WIDTH - 24) / LOG_FONT_WIDTH * LOG_FONT_WIDTH;
     render(plain, 0, 2, 0, &labels_en, NULL);
     render(text, 0, 2, 0, &labels_en, message);
     assert(memcmp(plain, text, sizeof(plain)) != 0);
     unsigned header_pixels = 0;
-    for (unsigned y = 0; y < 42; y++)
+    for (unsigned y = 0; y <= bottom; y++)
         for (unsigned x = 0; x < WIDTH; x++)
-            if (text[y * WIDTH + x] != rgb565(8, 11, 17))
+            if (text[y * WIDTH + x] != background())
                 header_pixels++;
     assert(header_pixels > 100);
 
@@ -58,9 +37,9 @@ static void check_error_message(void)
     for (unsigned y = 0; y < HEIGHT; y++) {
         for (unsigned x = 0; x < WIDTH; x++) {
             uint16_t pixel = bounded[1 + y * WIDTH + x];
-            if (y < 6 || y >= 41 || x < 12 || x >= 306)
+            if (y < top || y >= bottom || x < 12 || x >= right)
                 assert(pixel == 0x1234);
-            if (y >= 30 && y < 41 && pixel != 0x1234)
+            if (y >= last_row && y < bottom && pixel != 0x1234)
                 last_row_pixels++;
         }
     }
@@ -84,62 +63,31 @@ static void check_error_message(void)
     unlink(output);
 }
 
-static void check_desk(void)
+/* Every caption has English, Simplified and Traditional Chinese artwork. */
+static void check_languages(void)
 {
-    struct fb_var_screeninfo var = {
-        .xres = 172, .yres = 320, .xres_virtual = 172, .yres_virtual = 320,
-        .bits_per_pixel = 16,
-        .red = { .offset = 11, .length = 5 },
-        .green = { .offset = 5, .length = 6 },
-        .blue = { .offset = 0, .length = 5 },
-    };
-    struct fb_fix_screeninfo fix = {
-        .type = FB_TYPE_PACKED_PIXELS, .visual = FB_VISUAL_TRUECOLOR,
-        .line_length = 344, .smem_len = 344 * 320,
-    };
-    assert(valid_panel(&var, &fix));
-    var.nonstd = 1;
-    assert(!valid_panel(&var, &fix));
-    memcpy(fix.id, "fb_jd9853", sizeof("fb_jd9853"));
-    assert(valid_panel(&var, &fix));
-    var.nonstd = 2;
-    assert(!valid_panel(&var, &fix));
-    var.nonstd = 1;
-    var.red.offset = 0;
-    assert(!valid_panel(&var, &fix));
-    var.red.offset = 11;
-    var.xoffset = 1;
-    assert(!valid_panel(&var, &fix));
-    var.xoffset = 0;
-    fix.smem_len--;
-    assert(!valid_panel(&var, &fix));
-    {
-        uint16_t en[WIDTH * HEIGHT], zh[WIDTH * HEIGHT], tw[WIDTH * HEIGHT];
-        assert(language_labels("zh-TW") == language_labels("zh_tw"));
-        assert(language_labels("unknown") == &labels_en);
-        for (unsigned stage = 0; stage <= 7; stage++) {
-            render(en, stage, 0, 0, &labels_en, NULL);
-            render(zh, stage, 0, 0, &labels_zh, NULL);
-            render(tw, stage, 0, 0, &labels_zh_tw, NULL);
-            assert(memcmp(en, zh, sizeof(en)) != 0);
-            assert(memcmp(en, tw, sizeof(en)) != 0);
-        }
-        render(en, 0, 1, 0, &labels_en, NULL);
-        render(zh, 0, 1, 0, &labels_zh, NULL);
+    uint16_t en[WIDTH * HEIGHT], zh[WIDTH * HEIGHT], tw[WIDTH * HEIGHT];
+    assert(language_labels("zh-TW") == language_labels("zh_tw"));
+    assert(language_labels("unknown") == &labels_en);
+    for (unsigned stage = 0; stage <= 7; stage++) {
+        render(en, stage, 0, 0, &labels_en, NULL);
+        render(zh, stage, 0, 0, &labels_zh, NULL);
+        render(tw, stage, 0, 0, &labels_zh_tw, NULL);
         assert(memcmp(en, zh, sizeof(en)) != 0);
-        {
-            uint16_t saved_en[WIDTH * HEIGHT], saved_zh[WIDTH * HEIGHT];
-            render(saved_en, 0, 2, 0, &labels_en, NULL);
-            render(saved_zh, 0, 2, 0, &labels_zh, NULL);
-            assert(memcmp(en, saved_en, sizeof(en)) != 0);
-            assert(memcmp(saved_en, saved_zh, sizeof(saved_en)) != 0);
-        }
+        assert(memcmp(en, tw, sizeof(en)) != 0);
     }
-    check_rotation(344);
-    check_rotation(360);
-    check_error_message();
+    render(en, 0, 1, 0, &labels_en, NULL);
+    render(zh, 0, 1, 0, &labels_zh, NULL);
+    assert(memcmp(en, zh, sizeof(en)) != 0);
+    {
+        uint16_t saved_en[WIDTH * HEIGHT], saved_zh[WIDTH * HEIGHT];
+        render(saved_en, 0, 2, 0, &labels_en, NULL);
+        render(saved_zh, 0, 2, 0, &labels_zh, NULL);
+        assert(memcmp(en, saved_en, sizeof(en)) != 0);
+        assert(memcmp(saved_en, saved_zh, sizeof(saved_en)) != 0);
+    }
 }
-#else
+
 static void check_go_copy(size_t stride)
 {
     uint16_t frame[WIDTH * HEIGHT] = {0};
@@ -228,9 +176,8 @@ static void check_go(void)
     check_go_copy(512);
     check_go_render();
 }
-#endif
 
-/* Boot bar and animator tests run for both panel orientations. */
+/* Boot bar and animator tests. */
 static unsigned fill_width(const uint16_t *frame)
 {
     unsigned width = 0;
@@ -453,32 +400,23 @@ static void check_animation(size_t stride)
     free(before);
 }
 
-#ifdef ONEKVM_SPLASH_GO
 /* Go U-Boot draws 2% and 4% before Linux; the initramfs continues above them. */
 static void check_go_checkpoints(void)
 {
     assert(boot_stages[0].percent > 4 && !strcmp(boot_stages[0].name, "initramfs"));
     assert(stage_index("storage") == 1);
 }
-#endif
 
 int main(void)
 {
-#ifdef ONEKVM_SPLASH_GO
     check_go();
     check_go_checkpoints();
+    check_languages();
+    check_error_message();
     check_boot_progress(480);
     check_boot_progress(512);
     check_animation(480);
     check_animation(512);
-    puts("Go boot splash pixel format, layout, stride, progress and animation tests passed");
-#else
-    check_desk();
-    check_boot_progress(344);
-    check_boot_progress(360);
-    check_animation(344);
-    check_animation(360);
-    puts("boot splash pixel format, rotation, stride, progress and animation tests passed");
-#endif
+    puts("Go boot splash pixel format, layout, languages, log text, stride, progress and animation tests passed");
     return 0;
 }

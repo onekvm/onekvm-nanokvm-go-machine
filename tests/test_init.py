@@ -1,5 +1,4 @@
-"""Run the initramfs byte reader against the markers build-sd.py and mkfs write."""
-import importlib.util
+"""Run initramfs functions against the markers the image builder and mkfs write."""
 import os
 import re
 from pathlib import Path
@@ -10,15 +9,12 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).parents[1]
-spec = importlib.util.spec_from_file_location("go_sd", ROOT / "build-sd.py")
-sd = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sd)
 
 
 def init_function(name):
     lines = (ROOT / "init").read_text().splitlines()
-    start = lines.index(name + "() {")
-    end = lines.index("}", start)
+    start = next(i for i, line in enumerate(lines) if line.startswith(name + "() "))
+    end = lines.index("}" if lines[start].endswith("{") else ")", start)
     return "\n".join(lines[start:end + 1])
 
 
@@ -36,7 +32,9 @@ class BytesHex(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             image = Path(temp) / "disk"
             data = bytearray(4096)
-            data[:512] = sd.mbr()
+            # Disk ID 0x4f4b5647 of the go-sd profile, little-endian at 440.
+            struct.pack_into("<IH", data, 440, 0x4F4B5647, 0)
+            data[510:512] = b"\x55\xaa"
             image.write_bytes(data)
             self.assertEqual(self.read(image, 440, 4), "47564b4f")
             struct.pack_into("<I", data, 1024, 0xF2F52010)
@@ -48,74 +46,73 @@ class BytesHex(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
-class FirstBootInstall(unittest.TestCase):
-    """install_roots and install_slot_b on files: p2/p3 and the boot FAT replaced by temporary paths."""
+class SlotRootMount(unittest.TestCase):
+    def test_selects_the_read_only_mount_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "slot.img"
+            tools = Path(temp) / "tools"
+            tools.mkdir()
+            os.symlink(shutil.which("busybox"), tools / "hexdump")
+            script = "\n".join((init_function("bytes_hex"), init_function("mount_slot_root"),
+                                'mount() { printf "%s\n" "$*"; }', 'mount_slot_root "$1"'))
+            for fstype, data in (("squashfs", b"hsqs"),
+                                 ("erofs", bytes(1024) + b"\xe2\xe1\xf5\xe0"),
+                                 (None, bytes(2048))):
+                with self.subTest(fstype=fstype):
+                    image.write_bytes(data)
+                    result = subprocess.run([shutil.which("busybox"), "sh", "-c", script, "sh", str(image)],
+                                            env={"PATH": str(tools)}, capture_output=True, text=True)
+                    if fstype is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
+                    else:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, f"-t {fstype} -o ro {image} /rofs\n")
 
-    def run_init(self, temp, function):
+
+@unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
+class FirstBootInstall(unittest.TestCase):
+    """install_slot_b on files: the boot FAT replaced by a temporary directory.
+
+    Root B is copied by onekvm_carrier_copy_root_b from onekvm-system-lifecycle,
+    tested there; here it only succeeds or fails.
+    """
+
+    def run_init(self, temp, function, root_b_copied=True):
         tools = Path(temp) / "tools"
         tools.mkdir(exist_ok=True)
-        for applet in ("hexdump", "dd", "stat", "cp", "mv", "rm", "sha256sum", "sync"):
+        for applet in ("cp", "mv", "rm", "sha256sum", "sync"):
             if not (tools / applet).exists():
                 os.symlink(shutil.which("busybox"), tools / applet)
         body = init_function(function)
-        for device, variable in (("/dev/mmcblk1p", "${DEV}p"), ("/boot-config", "$BOOT"),
-                                 ("/proc/sys/vm/drop_caches", "$DROP")):
+        for device, variable in (("/boot-config", "$BOOT"), ("/proc/sys/vm/drop_caches", "$DROP")):
             body = body.replace(device, variable)
-        script = "\n".join((init_function("bytes_hex"), init_function("squashfs_bytes"), body,
-                            'root_file="$BOOT/onekvm/root.squashfs"', "ab_layout() { :; }", "mount() { :; }",
-                            function))
-        env = {"PATH": str(tools), "DEV": str(Path(temp) / "mmcblk1"), "BOOT": str(Path(temp) / "boot"),
-               "DROP": str(Path(temp) / "drop")}
+        script = "\n".join((body, "onekvm_storage_select() { :; }",
+                            "onekvm_carrier_copy_root_b() { echo copied >>\"$BOOT/../root-b\"; return $COPY; }",
+                            "mount() { :; }", function))
+        env = {"PATH": str(tools), "BOOT": str(Path(temp) / "boot"), "DROP": str(Path(temp) / "drop"),
+               "COPY": "0" if root_b_copied else "1"}
         return subprocess.run([shutil.which("busybox"), "sh", "-c", script], env=env,
                               capture_output=True, text=True).returncode
 
-    def card(self, temp, root_file=None, boot_files=()):
-        for part in "23":
-            Path(temp, "mmcblk1p" + part).write_bytes(b"\xaa" * (6 << 20))
+    def card(self, temp, boot_files=()):
         boot = Path(temp) / "boot"
         (boot / "onekvm").mkdir(parents=True)
         (boot / "onekvm" / "install-b").write_text("install\n")
-        if root_file is not None:
-            (boot / "onekvm" / "root.squashfs").write_bytes(root_file)
         for name, data in dict(boot_files).items():
             (boot / name).write_bytes(data)
         return boot
-
-    def squashfs(self, size, used):
-        data = bytearray(os.urandom(size))
-        data[:4] = b"hsqs"
-        struct.pack_into("<Q", data, 40, used)
-        return bytes(data)
-
-    def test_writes_the_root_file_to_both_slots_then_deletes_it(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = self.squashfs((3 << 20) + 4096, (3 << 20) + 5)
-            boot = self.card(temp, root)
-            self.assertEqual(self.run_init(temp, "install_roots"), 0)
-            for part in "23":
-                # On files dd also truncates; the card's partitions keep their size.
-                self.assertEqual(Path(temp, "mmcblk1p" + part).read_bytes()[:len(root)], root)
-            self.assertFalse((boot / "onekvm" / "root.squashfs").exists())
-            self.assertTrue((boot / "onekvm" / "install-b").exists())
-            self.assertEqual(Path(temp, "drop").read_text(), "3\n")
-
-    def test_keeps_the_slots_and_the_file_unless_it_is_padded_squashfs(self):
-        for root in (bytes(1 << 20), self.squashfs((1 << 20) + 512, 1 << 20)):
-            with tempfile.TemporaryDirectory() as temp:
-                boot = self.card(temp, root)
-                self.assertNotEqual(self.run_init(temp, "install_roots"), 0)
-                self.assertTrue((boot / "onekvm" / "root.squashfs").exists())
-                for part in "23":
-                    self.assertEqual(Path(temp, "mmcblk1p" + part).read_bytes(), b"\xaa" * (6 << 20))
 
     def test_copies_slot_a_fit_into_slot_b_then_clears_the_marker(self):
         with tempfile.TemporaryDirectory() as temp:
             fit = os.urandom(100000)
             boot = self.card(temp, boot_files={"boot-a.itb": fit})
             self.assertEqual(self.run_init(temp, "install_slot_b"), 0)
+            self.assertEqual(Path(temp, "root-b").read_text(), "copied\n")
             self.assertEqual((boot / "boot-b.itb").read_bytes(), fit)
             self.assertFalse((boot / "onekvm" / "install-b").exists())
             self.assertEqual(sorted(p.name for p in boot.iterdir()), ["boot-a.itb", "boot-b.itb", "onekvm"])
+            self.assertEqual(Path(temp, "drop").read_text(), "3\n")
 
     def test_copies_the_capsule_pair_of_the_vendor_u_boot(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -125,6 +122,53 @@ class FirstBootInstall(unittest.TestCase):
             self.assertEqual((boot / "dtb-b.img").read_bytes(), b"dtb")
             self.assertFalse((boot / "boot-b.itb").exists())
             self.assertFalse((boot / "onekvm" / "install-b").exists())
+
+    def test_slot_b_gets_no_boot_image_without_a_verified_root_b(self):
+        with tempfile.TemporaryDirectory() as temp:
+            boot = self.card(temp, boot_files={"boot-a.itb": b"fit"})
+            self.assertNotEqual(self.run_init(temp, "install_slot_b", root_b_copied=False), 0)
+            self.assertEqual(sorted(p.name for p in boot.iterdir()), ["boot-a.itb", "onekvm"])
+            self.assertTrue((boot / "onekvm" / "install-b").exists())
+
+
+@unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
+class StartupFailure(unittest.TestCase):
+    def run_startup(self, missing, arm_watchdog):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            busybox = shutil.which("busybox")
+            for library in ("storage-layout.sh", "carrier-expand.sh"):
+                if library != missing:
+                    (work / library).write_text(":\n")
+            (work / "pid").write_text("123\n")
+            reboot = work / "reboot"
+            reboot.write_text(f"#!{busybox} sh\nprintf 'reboot %s\\n' \"$*\"\nexit 42\n")
+            reboot.chmod(0o755)
+            init = (ROOT / "init").read_text()
+            startup = init[init.index("# Returns once the timer is armed"):init.index("# The logo stays")]
+            startup = (startup.replace("/usr/libexec/onekvm/onekvm-go-watchdog", "arm_watchdog")
+                       .replace("/run/onekvm/boot-watchdog.pid", str(work / "pid"))
+                       .replace("/usr/lib/onekvm/", f"{work}/"))
+            script = "\n".join((init_function("fail"),
+                                f"arm_watchdog() {{ return {0 if arm_watchdog else 1}; }}",
+                                'kill() { printf "kill %s\n" "$*"; }',
+                                "sleep() { exit 43; }", startup))
+            return subprocess.run([busybox, "sh", "-c", script], env={"PATH": temp},
+                                  capture_output=True, text=True, timeout=5)
+
+    def test_missing_library_stops_the_watchdog_feeder(self):
+        for library in ("storage-layout.sh", "carrier-expand.sh"):
+            with self.subTest(library=library):
+                result = self.run_startup(library, arm_watchdog=True)
+                self.assertEqual(result.returncode, 43)
+                self.assertIn("kill -KILL 123", result.stdout)
+                self.assertIn(f"/{library}; waiting for hardware watchdog reset", result.stdout)
+
+    def test_watchdog_failure_calls_forced_reboot(self):
+        result = self.run_startup("storage-layout.sh", arm_watchdog=False)
+        self.assertEqual(result.returncode, 42)
+        self.assertIn("watchdog could not be armed; restarting", result.stdout)
+        self.assertIn("reboot -f", result.stdout)
 
 
 class InitramfsBusyBox(unittest.TestCase):

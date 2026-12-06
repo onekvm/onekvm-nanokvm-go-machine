@@ -1,4 +1,4 @@
-"""The initramfs and root-system units hand the boot bar on in checkpoint order."""
+"""The Go initramfs hands the boot bar on in checkpoint order."""
 import os
 from pathlib import Path
 import re
@@ -8,14 +8,13 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).parents[1]
-UNITS = ROOT / "boot-splash" / "systemd"
 
 
 def go_checkpoints():
     source = (ROOT / "boot-splash" / "onekvm-boot-splash.c").read_text()
     table = source[source.index("boot_stages[] = {"):]
-    go = table[table.index("#ifdef ONEKVM_SPLASH_GO"):table.index("#else")]
-    return re.findall(r'\{ "([a-z]+)", (\d+), (\d+) \}', go)
+    table = table[:table.index("};")]
+    return re.findall(r'\{ "([a-z]+)", (\d+), (\d+) \}', table)
 
 
 def init_lines():
@@ -31,24 +30,6 @@ class Checkpoints(unittest.TestCase):
         self.assertGreater(percents[0], 4)
         self.assertEqual(percents, sorted(set(percents)))
         self.assertEqual(percents[-1], 100)
-
-    def test_units_mark_root_checkpoints_without_holding_up_targets(self):
-        self.assertEqual(sorted(path.name for path in UNITS.iterdir()), [
-            "onekvm-boot-progress-basic.service",
-            "onekvm-boot-progress-early.service",
-            "onekvm-boot-progress-sysinit.service",
-        ])
-        for stage in ("early", "sysinit", "basic"):
-            lines = (UNITS / f"onekvm-boot-progress-{stage}.service").read_text().splitlines()
-            self.assertIn(f"ExecStart=-/usr/sbin/onekvm-boot-splash progress {stage}", lines)
-            self.assertIn("Before=onekvm-device-screen-display.service", lines)
-            self.assertIn("DefaultDependencies=no", lines)
-            self.assertIn("RemainAfterExit=yes", lines)
-            self.assertFalse([line for line in lines if re.match(r"Before=.*\.target", line)])
-        self.assertIn("After=sysinit.target onekvm-boot-progress-early.service",
-                      (UNITS / "onekvm-boot-progress-sysinit.service").read_text().splitlines())
-        self.assertIn("After=basic.target onekvm-boot-progress-sysinit.service",
-                      (UNITS / "onekvm-boot-progress-basic.service").read_text().splitlines())
 
 
 class InitHandOff(unittest.TestCase):

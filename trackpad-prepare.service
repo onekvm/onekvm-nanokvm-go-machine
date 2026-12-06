@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare OneKVM Go trackpad FunctionFS
+DefaultDependencies=no
+Wants=sys-kernel-config.mount
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=onekvm.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/onekvm/go-trackpad-prepare start
+ExecStop=/usr/libexec/onekvm/go-trackpad-prepare stop
