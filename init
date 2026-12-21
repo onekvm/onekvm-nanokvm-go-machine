@@ -27,6 +27,11 @@ bytes_hex() {
 }
 
 mount_slot_root() (
+    if [ -e /proc/device-tree/onekvm,root-verity ] || command -v onekvm-root-verity >/dev/null 2>&1; then
+        mapped=$(onekvm-root-verity open "$1") || return 1
+        trap 'onekvm-root-verity close' EXIT
+        set -- "$mapped"
+    fi
     if [ "$(bytes_hex "$1" 0 4)" = 68737173 ]; then
         fstype=squashfs
     elif [ "$(bytes_hex "$1" 1024 4)" = e2e1f5e0 ]; then
@@ -34,7 +39,8 @@ mount_slot_root() (
     else
         return 1
     fi
-    mount -t "$fstype" -o ro "$1" /rofs
+    mount -t "$fstype" -o ro "$1" /rofs || return 1
+    trap - EXIT
 )
 
 # Only the complete A/B layout: disk ID and exact slot geometry. p4 may be
@@ -78,7 +84,11 @@ mount_userdata() {
 # fall back to.
 install_slot_b() {
     echo 'OneKVM Go: installing slot B'
+    if [ -e /proc/device-tree/onekvm,root-verity ] || command -v onekvm-root-verity >/dev/null 2>&1; then
+        ONEKVM_VERITY_BYTES=$(onekvm-root-verity size) || return 1
+    fi
     onekvm_storage_select 2>/dev/null && onekvm_carrier_copy_root_b || return 1
+    unset ONEKVM_VERITY_BYTES
     mount -o remount,rw /boot-config || return 1
     # The FIT, or the kernel and DTB capsules for the vendor U-Boot.
     for name in boot.itb kernel.img dtb.img; do

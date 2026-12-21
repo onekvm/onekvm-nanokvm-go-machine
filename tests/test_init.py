@@ -44,7 +44,6 @@ class BytesHex(unittest.TestCase):
             self.assertEqual(self.read(image, 1080, 2), "53ef")
 
 
-
 @unittest.skipUnless(shutil.which("busybox"), "needs BusyBox, as in the initramfs")
 class SlotRootMount(unittest.TestCase):
     def test_selects_the_read_only_mount_type(self):
@@ -180,6 +179,29 @@ class InitramfsBusyBox(unittest.TestCase):
             for operand in re.findall(r"\b(\w+)=", command):
                 self.assertIn(operand, ("if", "of", "bs", "count", "skip", "seek"), command)
         self.assertNotRegex(text, r"\bhead -c")
+
+
+@unittest.skipUnless(shutil.which("busybox"), "needs BusyBox")
+class ProtectedSlot(unittest.TestCase):
+    def test_only_mount_verified_device(self):
+        with tempfile.TemporaryDirectory() as work:
+            tools = Path(work)
+            os.symlink(shutil.which("busybox"), tools / "hexdump")
+            device = tools / "verified"
+            device.write_bytes(b"hsqs")
+            raw = tools / "raw"
+            raw.write_bytes(b"hsqs")
+            mapper = tools / "onekvm-root-verity"
+            mapper.write_text('#!/bin/sh\n[ "$1" = open ] && [ "$OK" = 1 ] || exit 1\necho "$VERIFIED"\n')
+            mapper.chmod(0o755)
+            script = "\n".join((init_function("bytes_hex"), init_function("mount_slot_root"),
+                                'mount() { echo "$*"; }', 'mount_slot_root "$1"'))
+            for ok in ("0", "1"):
+                result = subprocess.run([shutil.which("busybox"), "sh", "-c", script, "sh", str(raw)],
+                                        env={"PATH": work, "OK": ok, "VERIFIED": str(device)},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok == "1", result.stderr)
+                self.assertEqual(result.stdout.strip(), f"-t squashfs -o ro {device} /rofs" if ok == "1" else "")
 
 
 if __name__ == "__main__":
