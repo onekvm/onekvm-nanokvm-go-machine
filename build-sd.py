@@ -103,6 +103,7 @@ def main():
     p.add_argument("--build-id", required=True)
     p.add_argument("--extra-bootargs", default="systemd.show_status=error",
                    help="othbootargs in uEnv.txt")
+    p.add_argument("--verity", action="store_true", help="root image includes a verity tree and FEC")
     p.add_argument("--network-policy", action="store_true",
                    help="the root implements installer network policy v1")
     a = p.parse_args()
@@ -112,6 +113,7 @@ def main():
     try:
         subprocess.run([sys.executable, str(a.image_builder), "--profile", "go-sd", "--boot", str(bootfs),
                         "--rootfs", str(a.rootfs), "--output", str(a.output), "--build-id", a.build_id,
+                        *(["--verity"] if a.verity else []),
                         *(["--network-policy"] if a.network_policy else [])], check=True)
     finally:
         bootfs.unlink()
